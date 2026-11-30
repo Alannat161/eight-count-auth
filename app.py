@@ -1,19 +1,42 @@
 """Eight Count Auth: SQLite-backed JWKS server.
 
-Alanna Thompson — CSCE 3550, Project 2
+Alanna Thompson — CSCE 3550, Project 3
 """
 
 import base64
+import os
 import sqlite3
 import time
+import uuid
+from collections import deque
 from pathlib import Path
+from threading import Lock
 
 import jwt
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from flask import Flask, jsonify, request
 
 DATABASE = "totally_not_my_privateKeys.db"
+
+
+def key_cipher():
+    secret = os.environ.get("NOT_MY_KEY", "").encode()
+    if len(secret) not in (16, 24, 32):
+        raise ValueError("Set NOT_MY_KEY to a random 16, 24, or 32-byte AES key")
+    return AESGCM(secret)
+
+
+def seal(pem):
+    nonce = os.urandom(12)
+    return nonce + key_cipher().encrypt(nonce, pem, None)
+
+
+def unseal(blob):
+    return key_cipher().decrypt(blob[:12], blob[12:], None)
 
 
 def generate_private_key():
@@ -44,6 +67,30 @@ def initialize_database(database):
             """
         )
 
+        connection.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
+                email TEXT UNIQUE, date_registered TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                last_login TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS auth_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, request_ip TEXT NOT NULL,
+                request_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                user_id INTEGER REFERENCES users(id)
+            );
+        """)
+        connection.execute("PRAGMA secure_delete=ON")
+        connection.execute("BEGIN IMMEDIATE")
+        for kid, blob in connection.execute("SELECT kid, key FROM keys").fetchall():
+            if blob.startswith(b"-----BEGIN "):
+                serialization.load_pem_private_key(blob, password=None)
+                connection.execute(
+                    "UPDATE keys SET key=? WHERE kid=?", (seal(blob), kid)
+                )
+            else:
+                unseal(blob)
+
         expired = connection.execute(
             "SELECT kid FROM keys WHERE exp <= ? LIMIT 1",
             (now,),
@@ -58,13 +105,13 @@ def initialize_database(database):
         if expired is None:
             connection.execute(
                 "INSERT INTO keys (key, exp) VALUES (?, ?)",
-                (generate_private_key(), now - 3600),
+                (seal(generate_private_key()), now - 3600),
             )
 
         if valid is None:
             connection.execute(
                 "INSERT INTO keys (key, exp) VALUES (?, ?)",
-                (generate_private_key(), now + 7200),
+                (seal(generate_private_key()), now + 7200),
             )
 
 
@@ -104,7 +151,7 @@ def encode_integer(value):
 def public_jwk(row):
     """Derive public information without exposing private key material."""
     private_key = serialization.load_pem_private_key(
-        row["key"],
+        unseal(row["key"]),
         password=None,
     )
     numbers = private_key.public_key().public_numbers()
@@ -125,9 +172,39 @@ def create_app(database=DATABASE):
     app.config["DATABASE"] = str(Path(database).resolve())
     initialize_database(app.config["DATABASE"])
 
+    hasher = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1)
+    attempts = deque()
+    lock = Lock()
+
+    @app.post("/register")
+    def register():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or not all(
+            isinstance(body.get(k), str) and body[k].strip()
+            for k in ("username", "email")
+        ):
+            return jsonify(error="Username and email are required"), 400
+        password = str(uuid.uuid4())
+        try:
+            with sqlite3.connect(app.config["DATABASE"]) as db:
+                db.execute(
+                    "INSERT INTO users(username, email, password_hash) VALUES (?, ?, ?)",
+                    (body["username"], body["email"], hasher.hash(password)),
+                )
+        except sqlite3.IntegrityError:
+            return jsonify(error="Username or email already registered"), 409
+        return jsonify(password=password), 201
+
     @app.post("/auth")
     def authenticate():
         """Mock authentication and issue a signed JWT."""
+        with lock:
+            tick = time.monotonic()
+            while attempts and attempts[0] <= tick - 1:
+                attempts.popleft()
+            if len(attempts) >= 10:
+                return jsonify(error="Too many requests"), 429
+            attempts.append(tick)
         expired = "expired" in request.args
         rows = read_keys(app.config["DATABASE"], expired=expired)
 
@@ -139,16 +216,31 @@ def create_app(database=DATABASE):
 
         # Accept Basic auth, a JSON body, or no body for the test clients.
         username = "userABC"
+        password = None
         credentials = request.authorization
 
         if credentials and credentials.type.lower() == "basic":
+            password = credentials.password
             username = credentials.username or username
         else:
             body = request.get_json(silent=True)
             if isinstance(body, dict):
+                password = body.get("password")
                 supplied_username = body.get("username")
                 if isinstance(supplied_username, str) and supplied_username:
                     username = supplied_username
+
+        with sqlite3.connect(app.config["DATABASE"]) as db:
+            user = db.execute(
+                "SELECT id, password_hash FROM users WHERE username=?", (username,)
+            ).fetchone()
+        if user:
+            try:
+                if not isinstance(password, str):
+                    return jsonify(error="Invalid credentials"), 401
+                hasher.verify(user[1], password)
+            except VerifyMismatchError:
+                return jsonify(error="Invalid credentials"), 401
 
         # The expired route must return a JWT with an expired timestamp.
         expires = row["exp"] if expired else min(now + 3600, row["exp"])
@@ -156,10 +248,22 @@ def create_app(database=DATABASE):
 
         token = jwt.encode(
             {"sub": username, "iat": issued, "exp": expires},
-            row["key"],
+            unseal(row["key"]),
             algorithm="RS256",
             headers={"kid": str(row["kid"])},
         )
+        user_id = user[0] if user else None
+        with sqlite3.connect(app.config["DATABASE"]) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute(
+                "INSERT INTO auth_logs(request_ip, user_id) VALUES (?, ?)",
+                (request.remote_addr, user_id),
+            )
+            if user:
+                db.execute(
+                    "UPDATE users SET last_login=CURRENT_TIMESTAMP WHERE id=?",
+                    (user_id,),
+                )
         return app.response_class(token, mimetype="text/plain")
 
     @app.get("/.well-known/jwks.json")

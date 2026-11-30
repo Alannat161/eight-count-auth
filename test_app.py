@@ -1,13 +1,21 @@
 """Tests for Eight Count Auth."""
 
+import secrets
 import sqlite3
 import time
+import uuid
 
 import jwt
 import pytest
+from argon2 import PasswordHasher
 from cryptography.hazmat.primitives import serialization
 
-from app import create_app, initialize_database
+from app import create_app, generate_private_key, initialize_database, unseal
+
+
+@pytest.fixture(autouse=True)
+def encryption_key(monkeypatch):
+    monkeypatch.setenv("NOT_MY_KEY", secrets.token_urlsafe(24))
 
 
 @pytest.fixture
@@ -35,7 +43,7 @@ def verify_token(app, token, verify_exp=True):
     """Verify the actual signature using the matching stored public key."""
     header = jwt.get_unverified_header(token)
     row = next(row for row in database_rows(app) if str(row["kid"]) == header["kid"])
-    private_key = serialization.load_pem_private_key(row["key"], password=None)
+    private_key = serialization.load_pem_private_key(unseal(row["key"]), password=None)
     return jwt.decode(
         token,
         private_key.public_key(),
@@ -54,7 +62,7 @@ def test_database_contains_expired_and_valid_keys(app):
 
     for row in rows:
         assert isinstance(row["key"], bytes)
-        assert b"BEGIN RSA PRIVATE KEY" in row["key"]
+        assert b"BEGIN RSA PRIVATE KEY" not in row["key"]
 
 
 def test_restart_preserves_existing_keys(app):
@@ -216,3 +224,48 @@ def test_wrong_http_methods_are_rejected(client):
     assert client.get("/auth").status_code == 405
     assert client.post("/.well-known/jwks.json").status_code == 405
     assert client.get("/missing").status_code == 404
+
+
+def test_registration_and_logging(app, client):
+    details = {"username": "dancer", "email": "dancer@example.test"}
+    result = client.post("/register", json=details)
+    assert result.status_code == 201
+    password = result.json["password"]
+    assert uuid.UUID(password).version == 4
+    assert client.post("/register", json=details).status_code == 409
+    assert client.post("/register", json={}).status_code == 400
+    for wrong in ("incorrect", None):
+        assert (
+            client.post("/auth", json=dict(details, password=wrong)).status_code == 401
+        )
+    assert (
+        client.post("/auth", json=dict(details, password=password)).status_code == 200
+    )
+    with sqlite3.connect(app.config["DATABASE"]) as db:
+        uid, hashed, login = db.execute(
+            "SELECT id,password_hash,last_login FROM users"
+        ).fetchone()
+        assert PasswordHasher().verify(hashed, password) and login
+        assert db.execute(
+            "SELECT request_ip,user_id FROM auth_logs WHERE request_timestamp IS NOT NULL"
+        ).fetchall() == [("127.0.0.1", uid)]
+
+
+def test_rate_limit(app, client, monkeypatch):
+    clock = [5.0]
+    monkeypatch.setattr("app.time.monotonic", lambda: clock[0])
+    for _ in range(10):
+        assert client.post("/auth").status_code == 200
+    assert client.post("/auth").status_code == 429
+    with sqlite3.connect(app.config["DATABASE"]) as db:
+        assert db.execute("SELECT count(*) FROM auth_logs").fetchone()[0] == 10
+    clock[0] += 1
+    assert client.post("/auth").status_code == 200
+
+
+def test_migrate_legacy_key(app):
+    pem = generate_private_key()
+    with sqlite3.connect(app.config["DATABASE"]) as db:
+        db.execute("UPDATE keys SET key=?", (pem,))
+    initialize_database(app.config["DATABASE"])
+    assert all(unseal(row["key"]) == pem for row in database_rows(app))
