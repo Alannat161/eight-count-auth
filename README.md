@@ -1,6 +1,6 @@
 # Eight Count Auth
 
-**Alanna Thompson | aat0237 | CSCE 3550 — Project 2**
+**Alanna Thompson | aat0237 | CSCE 3550 — Project 3: Enhancing JWKS Server Security and User Management**
 
 Eight Count Auth is a Python JWKS server backed by SQLite. Its name
 comes from the eight counts used in dance.
